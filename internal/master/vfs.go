@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -65,14 +67,59 @@ type VFSSearchResult struct {
 	ModTime int64
 }
 
+// vfsSnapshotVersion identifies the on-disk schema of vfsSnapshot. Bump it
+// whenever the persisted shape changes in a way future loaders may need to
+// branch on.
+const vfsSnapshotVersion = 1
+
 type vfsSnapshot struct {
+	Version int
 	Files   map[string]*VFSFile
 	DirMeta map[string]*VFSDirMeta
+}
+
+// copyVFSDirMeta returns an independent deep copy of meta, safe to hand to a
+// caller outside vfs.mu (used by GetSFVData and SaveToDisk). raceCache/
+// zipRaceCache are intentionally omitted: they are internal cache state, never
+// part of the public GetSFVData contract, and always nil right after any
+// mutator that would make this copy visible (each invalidates the cache).
+func copyVFSDirMeta(meta *VFSDirMeta) *VFSDirMeta {
+	if meta == nil {
+		return nil
+	}
+	cp := &VFSDirMeta{
+		SFVName:             meta.SFVName,
+		SFVChecksum:         meta.SFVChecksum,
+		SFVAllowWithoutFile: meta.SFVAllowWithoutFile,
+		ZipExpectedParts:    meta.ZipExpectedParts,
+		ZipDIZChecksum:      meta.ZipDIZChecksum,
+	}
+	if len(meta.SFVEntries) > 0 {
+		cp.SFVEntries = make(map[string]uint32, len(meta.SFVEntries))
+		for name, crc := range meta.SFVEntries {
+			cp.SFVEntries[name] = crc
+		}
+	}
+	if len(meta.RequestEntries) > 0 {
+		cp.RequestEntries = append([]plugin.RequestRecord(nil), meta.RequestEntries...)
+	}
+	if len(meta.RequestFillEntries) > 0 {
+		cp.RequestFillEntries = append([]plugin.RequestFillRecord(nil), meta.RequestFillEntries...)
+	}
+	return cp
 }
 
 // VirtualFileSystem maintains the master's view of files across all slaves.
 //
 //	/ VirtualFileSystemDirectory.
+//
+// Invariant: once a *VFSFile is stored in files, its fields must never be
+// mutated again - every update builds a new VFSFile and replaces the map
+// entry (see AddFile). GetFile/ListDirectory/GetAllFiles rely on this to hand
+// out live pointers without copying: a published pointer is a frozen
+// snapshot, never touched again, only superseded by a new pointer under the
+// same key. Breaking this invariant reintroduces a data race between readers
+// holding an old pointer and writers mutating it in place.
 type VirtualFileSystem struct {
 	files          map[string]*VFSFile
 	children       map[string]map[string]struct{}
@@ -129,6 +176,15 @@ func (vfs *VirtualFileSystem) AddFile(path string, file VFSFile) {
 	// Normalize path
 	path = cleanVFSPath(path)
 	file.Path = path
+	if path == "/" {
+		// Root must always be a real directory regardless of SetProtectedDirs
+		// ordering - protectedDirs["/"] is only installed there, so without
+		// this guard a pre-SetProtectedDirs AddFile("/", ...) could replace
+		// root with a non-dir entry.
+		file.IsDir = true
+		file.IsSymlink = false
+		file.LinkTarget = ""
+	}
 	if file.LinkTarget != "" {
 		file.LinkTarget = cleanVFSPath(file.LinkTarget)
 	}
@@ -226,7 +282,9 @@ func (vfs *VirtualFileSystem) UpdateFileVerification(path string, checksum uint3
 	if file == nil || file.IsDir {
 		return false
 	}
-	file.Checksum = checksum
+	vfs.mutateFileLocked(path, func(cp *VFSFile) {
+		cp.Checksum = checksum
+	})
 	vfs.invalidateRaceCachesForPathLocked(path)
 	vfs.markPersistDirtyLocked()
 	return true
@@ -255,7 +313,9 @@ func (vfs *VirtualFileSystem) UpdateFileTransferSize(path string, sizeBytes int6
 	if sizeBytes <= file.Size {
 		return false
 	}
-	file.Size = sizeBytes
+	vfs.mutateFileLocked(path, func(cp *VFSFile) {
+		cp.Size = sizeBytes
+	})
 	vfs.invalidateRaceCachesForPathLocked(path)
 	vfs.markPersistDirtyLocked()
 	return true
@@ -280,20 +340,22 @@ func (vfs *VirtualFileSystem) ScrubReleaseRaceMetadata(rootPath, owner, group st
 		if filePath != rootPath && !strings.HasPrefix(filePath, rootPath+"/") {
 			continue
 		}
-		fileChanged := false
-		if owner != "" && file.Owner != owner {
-			file.Owner = owner
-			fileChanged = true
-		}
-		if group != "" && file.Group != group {
-			file.Group = group
-			fileChanged = true
-		}
-		if !file.IsDir && file.XferTime != 0 {
-			file.XferTime = 0
-			fileChanged = true
-		}
+		setOwner := owner != "" && file.Owner != owner
+		setGroup := group != "" && file.Group != group
+		setXferTime := !file.IsDir && file.XferTime != 0
+		fileChanged := setOwner || setGroup || setXferTime
 		if fileChanged {
+			vfs.mutateFileLocked(filePath, func(cp *VFSFile) {
+				if setOwner {
+					cp.Owner = owner
+				}
+				if setGroup {
+					cp.Group = group
+				}
+				if setXferTime {
+					cp.XferTime = 0
+				}
+			})
 			changed = true
 			affectedDirs[cleanVFSPath(filepath.Dir(filePath))] = struct{}{}
 		}
@@ -350,8 +412,14 @@ func (vfs *VirtualFileSystem) AddSymlink(linkPath, targetPath string) {
 		isDir = target.IsDir
 	}
 	if existing := vfs.files[linkPath]; existing != nil && existing.IsSymlink && existing.LinkTarget == targetPath {
-		existing.IsDir = isDir
-		existing.Seen = true
+		if existing.IsDir != isDir || !existing.Seen {
+			vfs.mutateFileLocked(linkPath, func(cp *VFSFile) {
+				cp.IsDir = isDir
+				cp.Seen = true
+			})
+			vfs.invalidateRaceCachesForPathLocked(linkPath)
+			vfs.markPersistDirtyLocked()
+		}
 		return
 	}
 	vfs.files[linkPath] = &VFSFile{
@@ -373,22 +441,29 @@ func (vfs *VirtualFileSystem) AddSymlink(linkPath, targetPath string) {
 	vfs.markPersistDirtyLocked()
 }
 
-func (vfs *VirtualFileSystem) Chmod(path string, mode uint32) {
+// Chmod updates path's mode. It returns false without effect if path does
+// not exist, so callers can report a failure instead of a silent success.
+func (vfs *VirtualFileSystem) Chmod(path string, mode uint32) bool {
 	vfs.mu.Lock()
 	defer vfs.mu.Unlock()
 
 	path = cleanVFSPath(path)
-	if f := vfs.files[path]; f != nil {
-		f.Mode = mode
-		f.LastModified = time.Now().Unix()
-		vfs.markPersistDirtyLocked()
+	if vfs.files[path] == nil {
+		return false
 	}
+	vfs.mutateFileLocked(path, func(cp *VFSFile) {
+		cp.Mode = mode
+		cp.LastModified = time.Now().Unix()
+	})
+	vfs.markPersistDirtyLocked()
+	return true
 }
 
 // MarkAllUnseen flags all files for a specific slave as unseen before a remerge.
 func (vfs *VirtualFileSystem) MarkAllUnseen(slaveName string) {
 	vfs.mu.Lock()
 	defer vfs.mu.Unlock()
+	changed := false
 	for _, path := range vfs.pathsForSlaveLocked(slaveName) {
 		file := vfs.files[path]
 		if file == nil {
@@ -397,13 +472,22 @@ func (vfs *VirtualFileSystem) MarkAllUnseen(slaveName string) {
 		}
 		if vfs.protectedDirs[path] {
 			vfs.reindexSlavePathLocked(path, file.SlaveName, "")
-			file.Seen = true
-			file.SlaveName = ""
+			vfs.mutateFileLocked(path, func(cp *VFSFile) {
+				cp.Seen = true
+				cp.SlaveName = ""
+			})
+			changed = true
 			continue
 		}
 		if file.SlaveName == slaveName {
-			file.Seen = false
+			vfs.mutateFileLocked(path, func(cp *VFSFile) {
+				cp.Seen = false
+			})
+			changed = true
 		}
+	}
+	if changed {
+		vfs.markPersistDirtyLocked()
 	}
 }
 
@@ -416,13 +500,20 @@ func (vfs *VirtualFileSystem) MarkSubtreeUnseen(slaveName, rootPath string) {
 
 	rootPath = cleanVFSPath(rootPath)
 	vfs.resetProtectedDirsLocked()
+	changed := false
 	for _, path := range vfs.collectSubtreePathsLocked(rootPath) {
 		if vfs.protectedDirs[path] {
 			continue
 		}
 		if file := vfs.files[path]; file != nil && file.SlaveName == slaveName {
-			file.Seen = false
+			vfs.mutateFileLocked(path, func(cp *VFSFile) {
+				cp.Seen = false
+			})
+			changed = true
 		}
+	}
+	if changed {
+		vfs.markPersistDirtyLocked()
 	}
 }
 
@@ -450,15 +541,22 @@ func (vfs *VirtualFileSystem) collectSubtreePathsLocked(rootPath string) []strin
 // a remerge never flags or purges them. Iterates the (small) protected set rather
 // than every file.
 func (vfs *VirtualFileSystem) resetProtectedDirsLocked() {
+	changed := false
 	for path, protected := range vfs.protectedDirs {
 		if !protected {
 			continue
 		}
 		if file := vfs.files[path]; file != nil {
 			vfs.reindexSlavePathLocked(path, file.SlaveName, "")
-			file.Seen = true
-			file.SlaveName = ""
+			vfs.mutateFileLocked(path, func(cp *VFSFile) {
+				cp.Seen = true
+				cp.SlaveName = ""
+			})
+			changed = true
 		}
+	}
+	if changed {
+		vfs.markPersistDirtyLocked()
 	}
 }
 
@@ -476,8 +574,10 @@ func (vfs *VirtualFileSystem) PurgeUnseen(slaveName string) {
 		}
 		if vfs.protectedDirs[path] {
 			vfs.reindexSlavePathLocked(path, file.SlaveName, "")
-			file.Seen = true
-			file.SlaveName = ""
+			vfs.mutateFileLocked(path, func(cp *VFSFile) {
+				cp.Seen = true
+				cp.SlaveName = ""
+			})
 			continue
 		}
 		if file.SlaveName == slaveName && !file.Seen {
@@ -599,10 +699,12 @@ func (vfs *VirtualFileSystem) SetProtectedDirs(paths []string) {
 		f := vfs.files[p]
 		if f != nil {
 			vfs.reindexSlavePathLocked(p, f.SlaveName, "")
-			f.Path = p
-			f.IsDir = true
-			f.Seen = true
-			f.SlaveName = ""
+			vfs.mutateFileLocked(p, func(cp *VFSFile) {
+				cp.Path = p
+				cp.IsDir = true
+				cp.Seen = true
+				cp.SlaveName = ""
+			})
 		}
 	}
 	for p, f := range vfs.files {
@@ -686,13 +788,17 @@ func (vfs *VirtualFileSystem) deletePathLocked(path string) bool {
 	if vfs.files[path] == nil {
 		return false
 	}
-	if strings.HasSuffix(strings.ToLower(filepath.Base(path)), ".sfv") {
+	if strings.HasSuffix(baseLower, ".sfv") {
 		if meta := vfs.dirMeta[parent]; meta != nil {
-			meta.SFVName = ""
-			meta.SFVEntries = nil
-			meta.SFVChecksum = 0
-			meta.SFVAllowWithoutFile = false
-			delete(vfs.dirMeta, parent)
+			deletedBase := strings.ToLower(filepath.Base(path))
+			activeBase := strings.ToLower(filepath.Base(meta.SFVName))
+			if meta.SFVName == "" || deletedBase == activeBase {
+				meta.SFVName = ""
+				meta.SFVEntries = nil
+				meta.SFVChecksum = 0
+				meta.SFVAllowWithoutFile = false
+				delete(vfs.dirMeta, parent)
+			}
 		}
 	}
 	clearZipMeta := baseLower == "file_id.diz" || strings.HasSuffix(baseLower, ".zip")
@@ -928,30 +1034,32 @@ func (vfs *VirtualFileSystem) HydrateRaceFile(path, owner, group string, sizeByt
 	if file == nil || file.IsDir {
 		return false
 	}
-	changed := false
 	currentOwner := strings.TrimSpace(file.Owner)
 	currentGroup := strings.TrimSpace(file.Group)
-	if isWeakMetadataValue(currentOwner) && !isWeakMetadataValue(owner) {
-		file.Owner = owner
-		changed = true
-	}
-	if isWeakMetadataValue(currentGroup) && !isWeakMetadataValue(group) {
-		file.Group = group
-		changed = true
-	}
-	if sizeBytes > 0 && sizeBytes > file.Size && (file.Size <= 0 || (file.XferTime <= 0 && file.Checksum == 0)) {
-		file.Size = sizeBytes
-		changed = true
-	}
-	if file.XferTime <= 0 && xferTime > 0 {
-		file.XferTime = xferTime
-		changed = true
-	}
-	if file.Checksum == 0 && checksum != 0 {
-		file.Checksum = checksum
-		changed = true
-	}
+	setOwner := isWeakMetadataValue(currentOwner) && !isWeakMetadataValue(owner)
+	setGroup := isWeakMetadataValue(currentGroup) && !isWeakMetadataValue(group)
+	setSize := sizeBytes > 0 && sizeBytes > file.Size && (file.Size <= 0 || (file.XferTime <= 0 && file.Checksum == 0))
+	setXferTime := file.XferTime <= 0 && xferTime > 0
+	setChecksum := file.Checksum == 0 && checksum != 0
+	changed := setOwner || setGroup || setSize || setXferTime || setChecksum
 	if changed {
+		vfs.mutateFileLocked(path, func(cp *VFSFile) {
+			if setOwner {
+				cp.Owner = owner
+			}
+			if setGroup {
+				cp.Group = group
+			}
+			if setSize {
+				cp.Size = sizeBytes
+			}
+			if setXferTime {
+				cp.XferTime = xferTime
+			}
+			if setChecksum {
+				cp.Checksum = checksum
+			}
+		})
 		vfs.markPersistDirtyLocked()
 	}
 	return changed
@@ -974,20 +1082,35 @@ func isWeakMetadataValue(value string) bool {
 }
 
 // FileExists checks if a path exists in the VFS
-func (vfs *VirtualFileSystem) FileExists(path string) bool {
+func (vfs *VirtualFileSystem) FileExists(p string) bool {
 	vfs.mu.RLock()
 	defer vfs.mu.RUnlock()
-	_, exists := vfs.files[filepath.Clean(path)]
+	p = cleanVFSPath(p)
+	if vfs.isExcludedPathLocked(p) {
+		return false
+	}
+	if vfs.isHiddenPathLocked(p) {
+		return false
+	}
+	_, exists := vfs.files[p]
 	return exists
 }
 
 // GetSlavesForPath returns the names of all slaves that have this file
-func (vfs *VirtualFileSystem) GetSlavesForPath(path string) []string {
+func (vfs *VirtualFileSystem) GetSlavesForPath(p string) []string {
 	vfs.mu.RLock()
 	defer vfs.mu.RUnlock()
 
-	file := vfs.files[filepath.Clean(path)]
-	if file == nil {
+	p = cleanVFSPath(p)
+	if vfs.isExcludedPathLocked(p) {
+		return nil
+	}
+	if vfs.isHiddenPathLocked(p) {
+		return nil
+	}
+
+	file := vfs.files[p]
+	if file == nil || file.SlaveName == "" {
 		return nil
 	}
 	return []string{file.SlaveName}
@@ -1010,12 +1133,87 @@ func (vfs *VirtualFileSystem) RenameFile(from, to string) {
 		return
 	}
 
+	vfs.renameLocked(from, to, fromParent, toParent, fromBase, toBase)
+}
+
+// DeleteFileIfUnchanged deletes path only if its current entry still matches
+// snapshot (captured earlier, e.g. before a slow slave round-trip). Returns
+// false without deleting anything if the entry changed or is gone.
+func (vfs *VirtualFileSystem) DeleteFileIfUnchanged(path string, snapshot *VFSFile) bool {
+	vfs.mu.Lock()
+	defer vfs.mu.Unlock()
+
+	path = cleanVFSPath(path)
+	if path == "/" {
+		return false
+	}
+	current := vfs.files[path]
+	if current == nil || snapshot == nil {
+		return false
+	}
+	if !vfsEntryUnchangedLocked(current, snapshot) {
+		return false
+	}
+	if !vfs.deletePathLocked(path) {
+		return false
+	}
+	parent := cleanVFSPath(filepath.Dir(path))
+	vfs.touchAncestorsLocked(parent, time.Now().Unix())
+	vfs.markPersistDirtyLocked()
+	return true
+}
+
+// RenameFileIfUnchanged renames from->to only if from's current entry still
+// matches snapshot (captured earlier). Returns false without renaming
+// anything if the entry changed or is gone.
+func (vfs *VirtualFileSystem) RenameFileIfUnchanged(from, to string, snapshot *VFSFile) bool {
+	vfs.mu.Lock()
+	defer vfs.mu.Unlock()
+
+	from = cleanVFSPath(from)
+	current := vfs.files[from]
+	if current == nil || snapshot == nil {
+		return false
+	}
+	if !vfsEntryUnchangedLocked(current, snapshot) {
+		return false
+	}
+
+	to = cleanVFSPath(to)
+	fromParent := cleanVFSPath(filepath.Dir(from))
+	toParent := cleanVFSPath(filepath.Dir(to))
+	fromBase := strings.ToLower(strings.TrimSpace(filepath.Base(from)))
+	toBase := strings.ToLower(strings.TrimSpace(filepath.Base(to)))
+
+	vfs.renameLocked(from, to, fromParent, toParent, fromBase, toBase)
+	return true
+}
+
+// renameLocked performs the actual subtree move plus SFV/file_id.diz/.zip
+// metadata bookkeeping shared by RenameFile and RenameFileIfUnchanged. Caller
+// must hold vfs.mu and must have already validated that from exists (and, for
+// the "IfUnchanged" variant, that it still matches the caller's snapshot).
+func (vfs *VirtualFileSystem) renameLocked(from, to, fromParent, toParent, fromBase, toBase string) {
 	vfs.moveSubtreeLocked(from, to, "")
-	if strings.HasSuffix(fromBase, ".sfv") && (fromParent != toParent || !strings.HasSuffix(toBase, ".sfv")) {
+	if strings.HasSuffix(fromBase, ".sfv") {
 		if meta := vfs.dirMeta[fromParent]; meta != nil {
-			meta.SFVName = ""
-			meta.SFVEntries = nil
-			delete(vfs.dirMeta, fromParent)
+			activeBase := strings.ToLower(filepath.Base(meta.SFVName))
+			isActive := meta.SFVName != "" && fromBase == activeBase
+			switch {
+			case isActive && fromParent == toParent && strings.HasSuffix(toBase, ".sfv"):
+				// Renamed in place: same tracked entries, new filename.
+				meta.SFVName = filepath.Base(to)
+				vfs.invalidateRaceCacheLocked(fromParent)
+			case isActive:
+				// Moved out of dir or renamed to a non-.sfv name: no longer valid here.
+				meta.SFVName = ""
+				meta.SFVEntries = nil
+				meta.SFVChecksum = 0
+				meta.SFVAllowWithoutFile = false
+				delete(vfs.dirMeta, fromParent)
+			default:
+				// Renamed a .sfv that wasn't the active one - meta untouched.
+			}
 		}
 	}
 	if fromBase == "file_id.diz" && (fromParent != toParent || toBase != "file_id.diz") {
@@ -1030,19 +1228,81 @@ func (vfs *VirtualFileSystem) RenameFile(from, to string) {
 	vfs.markPersistDirtyLocked()
 }
 
+// vfsEntryUnchangedLocked reports whether current is still "the same" entry as
+// snapshot for TOCTOU purposes. Files use pointer identity - the COW
+// invariant means ANY real mutation produces a new pointer at the same key,
+// so pointer equality exactly detects "untouched since snapshot was taken".
+// Directories use a field fingerprint instead, because routine COW rewrites
+// unrelated to delete/rename safety (e.g. touchAncestorsLocked bumping an
+// ancestor's LastModified) legitimately replace a directory's pointer even
+// though nothing about the directory itself, as far as this delete/rename is
+// concerned, actually changed. Note that touchAncestorsLocked only walks up
+// from the parent of whatever path just changed, so a directory's OWN
+// LastModified is only bumped this way if it is itself an ancestor of that
+// change (e.g. one of its own children was added/removed/renamed) - which is
+// exactly the case where treating it as "changed" is the correct, intended
+// TOCTOU protection, not a false positive.
+func vfsEntryUnchangedLocked(current, snapshot *VFSFile) bool {
+	if current == snapshot {
+		return true
+	}
+	if !snapshot.IsDir || !current.IsDir {
+		// A file snapshot must match by pointer identity; if it doesn't and
+		// either side isn't even a directory, treat as changed.
+		return false
+	}
+	return current.SlaveName == snapshot.SlaveName &&
+		current.IsSymlink == snapshot.IsSymlink &&
+		current.Size == snapshot.Size &&
+		current.LastModified == snapshot.LastModified
+}
+
 func (vfs *VirtualFileSystem) RelocateFile(from, to, newSlaveName string) {
 	vfs.mu.Lock()
 	defer vfs.mu.Unlock()
 
 	from = cleanVFSPath(from)
 	to = cleanVFSPath(to)
-	fromParent := cleanVFSPath(filepath.Dir(from))
-	toParent := cleanVFSPath(filepath.Dir(to))
 
 	file := vfs.files[from]
 	if file == nil {
 		return
 	}
+
+	vfs.relocateLocked(from, to, newSlaveName)
+}
+
+// RelocateFileIfUnchanged relocates from->to (onto newSlaveName) only if
+// from's current entry still matches snapshot (captured earlier, e.g. before
+// a long cross-slave copy). Returns false without relocating anything if the
+// entry changed or is gone, so the caller can clean up any bytes it already
+// copied to the destination instead of leaving them orphaned there while the
+// VFS still reflects the original, since-changed state.
+func (vfs *VirtualFileSystem) RelocateFileIfUnchanged(from, to, newSlaveName string, snapshot *VFSFile) bool {
+	vfs.mu.Lock()
+	defer vfs.mu.Unlock()
+
+	from = cleanVFSPath(from)
+	current := vfs.files[from]
+	if current == nil || snapshot == nil {
+		return false
+	}
+	if !vfsEntryUnchangedLocked(current, snapshot) {
+		return false
+	}
+
+	to = cleanVFSPath(to)
+	vfs.relocateLocked(from, to, newSlaveName)
+	return true
+}
+
+// relocateLocked performs the actual subtree move plus ancestor mtime
+// bookkeeping shared by RelocateFile and RelocateFileIfUnchanged. Caller must
+// hold vfs.mu and must have already validated that from exists (and, for the
+// "IfUnchanged" variant, that it still matches the caller's snapshot).
+func (vfs *VirtualFileSystem) relocateLocked(from, to, newSlaveName string) {
+	fromParent := cleanVFSPath(filepath.Dir(from))
+	toParent := cleanVFSPath(filepath.Dir(to))
 
 	vfs.moveSubtreeLocked(from, to, newSlaveName)
 
@@ -1252,6 +1512,7 @@ func (vfs *VirtualFileSystem) SaveToDisk(filePath string) error {
 		return nil
 	}
 	snapshot := vfsSnapshot{
+		Version: vfsSnapshotVersion,
 		Files:   make(map[string]*VFSFile, len(vfs.files)),
 		DirMeta: make(map[string]*VFSDirMeta, len(vfs.dirMeta)),
 	}
@@ -1266,31 +1527,22 @@ func (vfs *VirtualFileSystem) SaveToDisk(filePath string) error {
 		if meta == nil {
 			continue
 		}
-		copyMeta := &VFSDirMeta{}
-		if len(meta.SFVEntries) > 0 {
-			copyMeta.SFVEntries = make(map[string]uint32, len(meta.SFVEntries))
-			for name, crc := range meta.SFVEntries {
-				copyMeta.SFVEntries[name] = crc
-			}
-		}
-		copyMeta.SFVName = meta.SFVName
-		copyMeta.SFVChecksum = meta.SFVChecksum
-		copyMeta.SFVAllowWithoutFile = meta.SFVAllowWithoutFile
-		copyMeta.ZipExpectedParts = meta.ZipExpectedParts
-		copyMeta.ZipDIZChecksum = meta.ZipDIZChecksum
-		if len(meta.RequestEntries) > 0 {
-			copyMeta.RequestEntries = append([]plugin.RequestRecord(nil), meta.RequestEntries...)
-		}
-		if len(meta.RequestFillEntries) > 0 {
-			copyMeta.RequestFillEntries = append([]plugin.RequestFillRecord(nil), meta.RequestFillEntries...)
-		}
-		snapshot.DirMeta[dirPath] = copyMeta
+		snapshot.DirMeta[dirPath] = copyVFSDirMeta(meta)
 	}
 	vfs.mu.RUnlock()
+
+	// Time and count-failures over the actual disk I/O window only (dir
+	// creation through rename+dirsync), not the fast in-memory snapshot copy
+	// above. A rising VFSSaveDuration under load flags the persist tick as a
+	// hot-path contention risk; VFSSaveFailures is incremented on every
+	// internal failure return below so callers don't need to duplicate it.
+	t0 := time.Now()
+	defer func() { metrics.VFSSaveDuration.Observe(time.Since(t0)) }()
 
 	dir := filepath.Dir(filePath)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
+			metrics.VFSSaveFailures.Inc()
 			return fmt.Errorf("create vfs dir: %w", err)
 		}
 	}
@@ -1299,6 +1551,7 @@ func (vfs *VirtualFileSystem) SaveToDisk(filePath string) error {
 	tmpPattern := filepath.Base(filePath) + ".*.tmp"
 	f, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
+		metrics.VFSSaveFailures.Inc()
 		return fmt.Errorf("create vfs file: %w", err)
 	}
 	tmpPath := f.Name()
@@ -1307,12 +1560,54 @@ func (vfs *VirtualFileSystem) SaveToDisk(filePath string) error {
 	if err := enc.Encode(snapshot); err != nil {
 		f.Close()
 		os.Remove(tmpPath)
+		metrics.VFSSaveFailures.Inc()
 		return fmt.Errorf("encode vfs: %w", err)
 	}
-	f.Close()
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		metrics.VFSSaveFailures.Inc()
+		return fmt.Errorf("sync vfs file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpPath)
+		metrics.VFSSaveFailures.Inc()
+		return fmt.Errorf("close vfs file: %w", err)
+	}
+
+	// Rotate the previous generation into a .bak file via a hardlink before
+	// renaming the new content into place, so there is never a moment where
+	// neither a valid snapshot nor a valid backup exists on disk: the link
+	// captures the OLD filePath content, and only then does the rename swap
+	// in the new content. If filePath doesn't exist yet (first save ever)
+	// there's nothing to link from, which is fine.
+	bakPath := filePath + ".bak"
+	if err := os.Remove(bakPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("[VFS] failed to remove stale backup %s: %v", bakPath, err)
+	}
+	if err := os.Link(filePath, bakPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("[VFS] failed to create backup link %s: %v", bakPath, err)
+	}
 
 	if err := os.Rename(tmpPath, filePath); err != nil {
+		metrics.VFSSaveFailures.Inc()
 		return fmt.Errorf("rename vfs file: %w", err)
+	}
+
+	// Fsync the containing directory so the rename itself is durable across a
+	// power cut. Directory-fsync semantics/availability vary enough across
+	// filesystems that a failure here is logged, not fatal.
+	syncDir := dir
+	if syncDir == "" {
+		syncDir = "."
+	}
+	if df, err := os.Open(syncDir); err != nil {
+		log.Printf("[VFS] directory fsync warning for %s: %v", syncDir, err)
+	} else {
+		if err := df.Sync(); err != nil {
+			log.Printf("[VFS] directory fsync warning for %s: %v", syncDir, err)
+		}
+		df.Close()
 	}
 
 	vfs.mu.Lock()
@@ -1325,43 +1620,107 @@ func (vfs *VirtualFileSystem) SaveToDisk(filePath string) error {
 	return nil
 }
 
-// LoadFromDisk loads the VFS from a previously saved gob file.
-// Called on master startup before slaves connect.
-func (vfs *VirtualFileSystem) LoadFromDisk(filePath string) error {
-	f, err := os.Open(filePath)
+// SweepOrphanedTempFiles removes leftover "<base>.*.tmp" files left behind by
+// a SaveToDisk call that was interrupted (e.g. by a power cut) before it
+// could rename its temp file into place. It should be called once at master
+// startup, alongside LoadFromDisk, so orphaned tmp files never accumulate.
+// Returns the number of tmp files removed.
+func (vfs *VirtualFileSystem) SweepOrphanedTempFiles(filePath string) int {
+	dir := filepath.Dir(filePath)
+	pattern := filepath.Join(dir, filepath.Base(filePath)+".*.tmp")
+	matches, err := filepath.Glob(pattern)
 	if err != nil {
-		if os.IsNotExist(err) {
-			log.Printf("[VFS] No saved VFS at %s, starting fresh", filePath)
-			return nil
+		log.Printf("[VFS] failed to glob orphaned tmp files with pattern %s: %v", pattern, err)
+		return 0
+	}
+	count := 0
+	for _, match := range matches {
+		if err := os.Remove(match); err != nil {
+			log.Printf("[VFS] failed to remove orphaned tmp file %s: %v", match, err)
+			continue
 		}
-		return fmt.Errorf("open vfs file: %w", err)
+		count++
+	}
+	if count > 0 {
+		log.Printf("[VFS] swept %d orphaned tmp file(s) from %s", count, dir)
+	}
+	return count
+}
+
+// decodeVFSSnapshotFile opens the gob file at path and decodes it, trying the
+// modern vfsSnapshot format first and falling back to the legacy bare
+// map[string]*VFSFile format used before vfsSnapshot existed. It is the sole
+// decode-with-fallback implementation, shared by LoadFromDisk's primary
+// attempt and its .bak recovery attempt.
+func decodeVFSSnapshotFile(path string) (files map[string]*VFSFile, dirMeta map[string]*VFSDirMeta, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer f.Close()
 
-	vfs.mu.Lock()
-	defer vfs.mu.Unlock()
-
 	dec := gob.NewDecoder(f)
 	var snapshot vfsSnapshot
-	if err := dec.Decode(&snapshot); err != nil {
+	if decErr := dec.Decode(&snapshot); decErr != nil {
 		if _, seekErr := f.Seek(0, 0); seekErr != nil {
-			return fmt.Errorf("decode vfs: %w", err)
+			return nil, nil, decErr
 		}
 		dec = gob.NewDecoder(f)
 		var legacyFiles map[string]*VFSFile
 		if legacyErr := dec.Decode(&legacyFiles); legacyErr != nil {
-			return fmt.Errorf("decode vfs: %w", err)
+			return nil, nil, decErr
 		}
-		vfs.files = legacyFiles
-		vfs.dirMeta = make(map[string]*VFSDirMeta)
-	} else {
-		vfs.files = snapshot.Files
-		if snapshot.DirMeta != nil {
-			vfs.dirMeta = snapshot.DirMeta
-		} else {
-			vfs.dirMeta = make(map[string]*VFSDirMeta)
-		}
+		return legacyFiles, make(map[string]*VFSDirMeta), nil
 	}
+
+	// snapshot.Version is available here for future format-evolution checks
+	// (e.g. migrating older layouts) but nothing gates on it yet.
+	dm := snapshot.DirMeta
+	if dm == nil {
+		dm = make(map[string]*VFSDirMeta)
+	}
+	return snapshot.Files, dm, nil
+}
+
+// LoadFromDisk loads the VFS from a previously saved gob file.
+// Called on master startup before slaves connect.
+func (vfs *VirtualFileSystem) LoadFromDisk(filePath string) error {
+	if _, statErr := os.Stat(filePath); statErr != nil {
+		if os.IsNotExist(statErr) {
+			log.Printf("[VFS] No saved VFS at %s, starting fresh", filePath)
+			return nil
+		}
+		return fmt.Errorf("open vfs file: %w", statErr)
+	}
+
+	files, dirMeta, decErr := decodeVFSSnapshotFile(filePath)
+	if decErr != nil {
+		// Both the modern and legacy formats failed to decode: the file is
+		// corrupt. Rename it aside so the evidence survives instead of being
+		// silently overwritten by the next SaveToDisk.
+		corruptPath := filePath + ".corrupt." + strconv.FormatInt(time.Now().Unix(), 10)
+		if renameErr := os.Rename(filePath, corruptPath); renameErr != nil {
+			log.Printf("[VFS] failed to rename corrupt snapshot %s to %s: %v", filePath, corruptPath, renameErr)
+		} else {
+			log.Printf("[VFS] renamed corrupt snapshot %s to %s", filePath, corruptPath)
+		}
+
+		// Fall back to the previous generation captured by SaveToDisk's
+		// backup rotation, if one exists and decodes cleanly.
+		bakPath := filePath + ".bak"
+		bakFiles, bakDirMeta, bakErr := decodeVFSSnapshotFile(bakPath)
+		if bakErr != nil {
+			return fmt.Errorf("decode vfs: %w", decErr)
+		}
+		log.Printf("[VFS] recovered from backup snapshot %s after primary was corrupt", bakPath)
+		files, dirMeta = bakFiles, bakDirMeta
+	}
+
+	vfs.mu.Lock()
+	defer vfs.mu.Unlock()
+
+	vfs.files = files
+	vfs.dirMeta = dirMeta
 
 	// Ensure root exists
 	if _, ok := vfs.files["/"]; !ok {
@@ -1379,11 +1738,11 @@ func (vfs *VirtualFileSystem) LoadFromDisk(filePath string) error {
 	if vfs.excludePaths == nil {
 		vfs.excludePaths = make(map[string]bool)
 	}
+	vfs.persistVersion = 0
+	vfs.savedVersion = 0
 	vfs.pruneExcludedPathsLocked()
 	vfs.pruneHiddenPathsLocked()
 	vfs.rebuildChildrenLocked()
-	vfs.persistVersion = 0
-	vfs.savedVersion = 0
 
 	log.Printf("[VFS] Loaded %d entries from %s", len(vfs.files), filePath)
 	return nil
@@ -1452,14 +1811,14 @@ func (vfs *VirtualFileSystem) pruneHiddenPathsLocked() {
 }
 
 func cleanVFSPath(p string) string {
-	p = filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
-	if p == "." || p == "" {
+	p = filepath.ToSlash(strings.TrimSpace(p))
+	if p == "" || p == "." {
 		return "/"
 	}
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	return p
+	return path.Clean(p)
 }
 
 // SetSFVData caches parsed SFV entries on a directory.
@@ -1507,7 +1866,7 @@ func (vfs *VirtualFileSystem) GetSFVData(dirPath string) *VFSDirMeta {
 	if !vfs.sfvMetaValidLocked(dirPath, meta) {
 		return nil
 	}
-	return meta
+	return copyVFSDirMeta(meta)
 }
 
 func (vfs *VirtualFileSystem) CacheZipExpectedParts(dirPath string, expected int, dizChecksum uint32) {
@@ -1858,6 +2217,20 @@ func (vfs *VirtualFileSystem) deleteFileEntryOnlyLocked(path string) {
 	delete(vfs.files, path)
 }
 
+// mutateFileLocked copy-replaces the entry at path. mutate receives the copy.
+// Returns false if the path is absent. Callers own cache invalidation and
+// dirty marks.
+func (vfs *VirtualFileSystem) mutateFileLocked(path string, mutate func(cp *VFSFile)) bool {
+	file := vfs.files[path]
+	if file == nil {
+		return false
+	}
+	cp := *file
+	mutate(&cp)
+	vfs.files[path] = &cp
+	return true
+}
+
 func (vfs *VirtualFileSystem) rebuildSlavePathsLocked() {
 	vfs.slavePaths = make(map[string]map[string]struct{})
 	for path, file := range vfs.files {
@@ -1901,18 +2274,21 @@ func (vfs *VirtualFileSystem) ensureParentDirsLocked(path string, slaveName stri
 
 	dir := cleanVFSPath(filepath.Dir(path))
 	for dir != "." && dir != "" {
-		if existing, exists := vfs.files[dir]; !exists {
+		if _, exists := vfs.files[dir]; !exists {
 			vfs.files[dir] = &VFSFile{
-				Path:      dir,
-				IsDir:     true,
-				SlaveName: slaveName,
-				Seen:      true,
+				Path:         dir,
+				IsDir:        true,
+				SlaveName:    slaveName,
+				Seen:         true,
+				LastModified: time.Now().Unix(),
 			}
 			vfs.addSlavePathLocked(slaveName, dir)
 		} else {
-			existing.Path = dir
-			existing.IsDir = true
-			existing.Seen = true
+			vfs.mutateFileLocked(dir, func(cp *VFSFile) {
+				cp.Path = dir
+				cp.IsDir = true
+				cp.Seen = true
+			})
 		}
 		vfs.ensureChildrenBucketLocked(dir)
 		if dir == "/" {
@@ -1975,12 +2351,20 @@ func (vfs *VirtualFileSystem) moveSubtreeLocked(from, to, newSlaveName string) b
 	}
 	vfs.ensureParentDirsLocked(to, slaveForParents)
 	for _, mv := range moves {
-		mv.file.Path = mv.newPath
+		newSlaveNameForFile := mv.file.SlaveName
 		if strings.TrimSpace(newSlaveName) != "" {
-			mv.file.SlaveName = newSlaveName
+			newSlaveNameForFile = newSlaveName
 		}
+		// mv.file was already unpublished from mv.oldPath above, so this raw
+		// pointer assignment is safe: it is immediately superseded by
+		// mutateFileLocked's copy-replace below, under the same lock, before any
+		// reader could ever observe mv.newPath.
 		vfs.files[mv.newPath] = mv.file
-		vfs.addSlavePathLocked(mv.file.SlaveName, mv.newPath)
+		vfs.mutateFileLocked(mv.newPath, func(cp *VFSFile) {
+			cp.Path = mv.newPath
+			cp.SlaveName = newSlaveNameForFile
+		})
+		vfs.addSlavePathLocked(newSlaveNameForFile, mv.newPath)
 		if mv.file.IsDir {
 			vfs.ensureChildrenBucketLocked(mv.newPath)
 		}
@@ -2000,10 +2384,10 @@ func (vfs *VirtualFileSystem) touchAncestorsLocked(path string, ts int64) {
 	}
 	current := cleanVFSPath(path)
 	for current != "." && current != "" {
-		if f := vfs.files[current]; f != nil && f.IsDir {
-			if ts > f.LastModified {
-				f.LastModified = ts
-			}
+		if f := vfs.files[current]; f != nil && f.IsDir && ts > f.LastModified {
+			vfs.mutateFileLocked(current, func(cp *VFSFile) {
+				cp.LastModified = ts
+			})
 		}
 		if current == "/" {
 			break
@@ -2030,12 +2414,28 @@ func (vfs *VirtualFileSystem) rebuildChildrenLocked() {
 		if cleanPath != path {
 			delete(vfs.files, path)
 			if _, exists := vfs.files[cleanPath]; !exists {
-				file.Path = cleanPath
+				// file was only ever keyed at the dirty path (now deleted above), so
+				// this raw pointer assignment is safe: it is immediately superseded
+				// by mutateFileLocked's copy-replace below, under the same lock,
+				// before any reader could ever observe cleanPath.
 				vfs.files[cleanPath] = file
+				vfs.mutateFileLocked(cleanPath, func(cp *VFSFile) {
+					cp.Path = cleanPath
+				})
+			} else {
+				// The canonical key is already occupied by another entry, so the
+				// entry previously keyed at the dirty path is dropped (deterministic
+				// keep-existing behavior).
+				log.Printf("[VFS] dropping entry %s: canonical key %s already occupied", path, cleanPath)
+				metrics.VFSRebuildCollisions.Inc()
 			}
 			continue
 		}
-		file.Path = cleanPath
+		if file.Path != cleanPath {
+			vfs.mutateFileLocked(path, func(cp *VFSFile) {
+				cp.Path = cleanPath
+			})
+		}
 	}
 
 	paths := make([]string, 0, len(vfs.files))

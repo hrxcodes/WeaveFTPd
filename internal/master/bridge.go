@@ -25,6 +25,18 @@ import (
 
 // Bridge implements core.MasterBridge by wrapping a SlaveManager.
 // It's the glue between the FTP command layer (core) and the slave management layer (master).
+//
+// Ownership convention (see core.MasterBridge's own doc comment for the
+// caller-facing side of this): every core.MasterFileEntry, map, or slice a
+// Bridge method returns to internal/core is a caller-owned copy. Internally,
+// Bridge methods and their callers (ftp_handlers.go, slave_manager.go,
+// race_db.go, vfs_markers.go) do get raw *VFSFile pointers back from the VFS
+// (GetFile/ListDirectory/GetAllFiles) - those are immutable snapshots under
+// the VFS's copy-on-write invariant (VirtualFileSystem's doc comment in
+// vfs.go) and must never be mutated in place, only ever superseded by a new
+// pointer via the VFS's own mutator methods. ListDirectory's returned
+// []*VFSFile is a freshly built slice each call, so appending to or
+// reordering that slice is safe; writing through any of its elements is not.
 type Bridge struct {
 	sm     *SlaveManager
 	raceDB *RaceDB
@@ -1281,7 +1293,19 @@ func (b *Bridge) RelocatePathToSlave(from, toDir, toName, targetSlave string) er
 		if err := b.relocateAcrossSlaves(file, rs, destSlave, from, toPath); err != nil {
 			return err
 		}
-		b.sm.GetVFS().RelocateFile(from, toPath, destSlave.Name())
+		if !b.sm.GetVFS().RelocateFileIfUnchanged(from, toPath, destSlave.Name(), file) {
+			// The VFS entry at `from` was replaced (remerge/upload/other
+			// mutation) during the up-to-30-minute cross-slave copy above, so
+			// the snapshot this relocate was planned against is stale. The
+			// copy already landed on destSlave under a path nothing in the
+			// VFS points at, so clean it up rather than leaving it orphaned,
+			// and abort without touching raceDB/marker state for `from`/`toPath`.
+			log.Printf("[Bridge] VFS entry for %s changed during cross-slave relocate to %s; aborting and cleaning up copied bytes on %s", from, toPath, destSlave.Name())
+			if cleanupErr := b.deletePathOnSlave(destSlave, toPath); cleanupErr != nil {
+				log.Printf("[Bridge] Failed to clean up orphaned relocate copy %s on %s: %v", toPath, destSlave.Name(), cleanupErr)
+			}
+			return fmt.Errorf("path changed during relocate, aborted: %s", from)
+		}
 		if b.raceDB != nil {
 			isDir := file.IsDir
 			if err := b.raceDB.RenamePath(filepath.Clean(from), filepath.Clean(toPath), isDir); err != nil {
@@ -1304,7 +1328,14 @@ func (b *Bridge) RelocatePathToSlave(from, toDir, toName, targetSlave string) er
 	if errResp, ok := resp.(*protocol.AsyncResponseError); ok {
 		return fmt.Errorf("%s", errResp.Message)
 	}
-	b.sm.GetVFS().RenameFile(from, toPath)
+	if !b.sm.GetVFS().RenameFileIfUnchanged(from, toPath, file) {
+		// Same-slave relocate already succeeded physically on rs; only the
+		// VFS bookkeeping is stale here (no separate copy to clean up), so
+		// log and leave it for the next remerge to reconcile, same as the
+		// ftp_handlers.go DeleteFile/RenameFile TOCTOU handling.
+		log.Printf("[Bridge] VFS entry for %s changed during relocate round-trip; leaving VFS as-is (next remerge reconciles)", from)
+		return nil
+	}
 	if b.raceDB != nil {
 		isDir := file.IsDir
 		if err := b.raceDB.RenamePath(filepath.Clean(from), filepath.Clean(toPath), isDir); err != nil {
@@ -1698,7 +1729,9 @@ func (b *Bridge) Chmod(path string, mode uint32) error {
 			return fmt.Errorf("%s", errResp.Message)
 		}
 	}
-	b.sm.GetVFS().Chmod(path, mode)
+	if !b.sm.GetVFS().Chmod(path, mode) {
+		return fmt.Errorf("path not found: %s", path)
+	}
 	return nil
 }
 

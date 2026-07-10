@@ -15,6 +15,17 @@ type TransferReadyFunc func(slaveName string, transferIdx int32)
 //
 // This mirrors 's approach where the FTP command layer calls into
 // GlobalContext -> SlaveManager -> RemoteSlave for all slave operations.
+//
+// Ownership convention: every map, slice, or MasterFileEntry value returned
+// across this boundary is a caller-owned copy (or a freshly-built value with
+// no aliasing back into master's VFS) - callers on the core side may read and
+// mutate their own copies freely. The master package's internal VFS entries
+// (*VFSFile) never cross this boundary directly; they are converted to
+// MasterFileEntry/plain values first. Within internal/master itself, raw
+// *VFSFile pointers obtained from the VFS (GetFile/ListDirectory/GetAllFiles)
+// are immutable snapshots under the VFS's copy-on-write invariant - see the
+// doc comment on VirtualFileSystem in internal/master/vfs.go - and must never
+// be written to, even internally.
 type MasterBridge interface {
 	// ListDir returns directory entries from the master's VFS
 	ListDir(dirPath string) []MasterFileEntry

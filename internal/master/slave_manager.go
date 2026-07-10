@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"weaveftpd/internal/core"
+	"weaveftpd/internal/metrics"
 	"weaveftpd/internal/protocol"
 	"weaveftpd/internal/zipscript"
 )
@@ -137,6 +138,14 @@ type SlaveManager struct {
 	backgroundRemergeWake chan struct{}
 
 	startupCachedSlaves sync.Map
+
+	// staleSlaveClearAfterNs is the opt-in (default 0/disabled) delay, in
+	// nanoseconds, past boot after which a slave still sitting in
+	// startupCachedSlaves (i.e. it never reconnected) has its cached VFS view
+	// cleared via ClearSlave by staleSlaveClearLoop. atomic.Int64 so a config
+	// rehash from another goroutine can update it while the sweep loop reads
+	// it concurrently.
+	staleSlaveClearAfterNs atomic.Int64
 }
 
 type slaveAuthState struct {
@@ -696,11 +705,23 @@ func (sm *SlaveManager) getPolicy(name string) (SlaveRoutePolicy, bool) {
 // Start begins listening for slave connections.
 // ().
 func (sm *SlaveManager) Start() error {
+	// Sweep any orphaned temp files left behind by a SaveToDisk call that was
+	// interrupted (e.g. by a power cut) before it could rename into place.
+	sm.vfs.SweepOrphanedTempFiles(vfsFilePath)
+
 	// Load saved VFS from disk (if exists)
-	sm.vfs.LoadFromDisk(vfsFilePath)
-	for _, slaveName := range sm.vfs.SlaveNames() {
+	if err := sm.vfs.LoadFromDisk(vfsFilePath); err != nil {
+		log.Printf("[VFS] snapshot load failed: %v; starting with empty VFS", err)
+		metrics.VFSLoadFailures.Inc()
+	}
+	names := sm.vfs.SlaveNames()
+	for _, slaveName := range names {
 		sm.startupCachedSlaves.Store(slaveName, struct{}{})
 	}
+	if len(names) > 0 {
+		log.Printf("[SlaveManager] Serving cached VFS state for %d slave(s) pending reconnect confirmation: %s", len(names), strings.Join(names, ", "))
+	}
+	metrics.VFSCachedSlavesAwaitingReconnect.Set(int64(len(names)))
 
 	var listener net.Listener
 	var err error
@@ -733,8 +754,61 @@ func (sm *SlaveManager) Start() error {
 	go sm.vfsPersistLoop()
 	go sm.diskStatusLoop()
 	go sm.backgroundRemergeLoop()
+	go sm.staleSlaveClearLoop()
 
 	return nil
+}
+
+// SetStaleSlaveClearAfter configures the opt-in stale-slave auto-clear delay
+// (see staleSlaveClearLoop). d <= 0 disables the sweep, which is the default.
+func (sm *SlaveManager) SetStaleSlaveClearAfter(d time.Duration) {
+	sm.staleSlaveClearAfterNs.Store(int64(d))
+}
+
+func (sm *SlaveManager) getStaleSlaveClearAfter() time.Duration {
+	return time.Duration(sm.staleSlaveClearAfterNs.Load())
+}
+
+// staleSlaveClearLoop is an opt-in (default-disabled) sweep that clears a
+// slave's cached VFS view if it never reconnected within
+// staleSlaveClearAfter of boot. Disabled (staleSlaveClearAfter == 0) by
+// default: auto-clearing changes operator-visible behavior during planned
+// maintenance windows, so this must be explicitly opted into via
+// stale_slave_clear_after in config.
+func (sm *SlaveManager) staleSlaveClearLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	bootTime := time.Now()
+
+	for sm.running.Load() {
+		<-ticker.C
+		sm.sweepStaleSlavesOnce(time.Now(), bootTime)
+	}
+}
+
+// sweepStaleSlavesOnce contains the actual clearing decision logic for
+// staleSlaveClearLoop, factored out so it can be exercised synchronously in
+// tests without waiting on a real ticker.
+func (sm *SlaveManager) sweepStaleSlavesOnce(now, bootTime time.Time) {
+	after := sm.getStaleSlaveClearAfter()
+	if after <= 0 {
+		return
+	}
+	if now.Sub(bootTime) < after {
+		return
+	}
+	sm.startupCachedSlaves.Range(func(key, _ interface{}) bool {
+		slaveName, ok := key.(string)
+		if !ok {
+			return true
+		}
+		if _, stillCached := sm.startupCachedSlaves.LoadAndDelete(slaveName); stillCached {
+			log.Printf("[SlaveManager] Slave %s never reconnected within %s of boot; clearing its cached VFS view (stale_slave_clear_after)", slaveName, after)
+			sm.vfs.ClearSlave(slaveName)
+			metrics.VFSCachedSlavesAwaitingReconnect.Dec()
+		}
+		return true
+	})
 }
 
 func (sm *SlaveManager) acceptLoop() {
@@ -1440,6 +1514,7 @@ func (sm *SlaveManager) initializeSlaveRemerge(rs *RemoteSlave, basePath string,
 	if !scoped {
 		if _, useCachedVFS := sm.startupCachedSlaves.LoadAndDelete(rs.name); useCachedVFS {
 			log.Printf("[SlaveManager] Reusing cached VFS for slave %s on startup; skipping initial remerge", rs.name)
+			metrics.VFSCachedSlavesAwaitingReconnect.Dec()
 			rs.clearActiveRemerge("")
 			rs.SetAvailable(true)
 			sm.publishDiskStatus(rs)
@@ -2548,6 +2623,14 @@ func (sm *SlaveManager) Stop() {
 	sm.slavesMu.RUnlock()
 }
 
+// maxRemergeSaveHoldoff caps how long the persist tick will defer saving
+// while a slave is remerging. Remerges can run for a long time in the
+// background; without a cap, mutations made during a long remerge would go
+// completely unpersisted until it finishes, so a crash mid-remerge could lose
+// everything since the last successful save. Once the holdoff expires, the
+// save is forced through even if a remerge is still in flight.
+const maxRemergeSaveHoldoff = 5 * time.Minute
+
 // vfsPersistLoop saves the VFS to disk.
 func (sm *SlaveManager) vfsPersistLoop() {
 	// Save often enough to survive crashes, but not so often that large VFS
@@ -2555,14 +2638,23 @@ func (sm *SlaveManager) vfsPersistLoop() {
 	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 
+	// Track the last successful save so the remerge holdoff (above) has a
+	// clock to bound itself against. Initialized to "now" so the very first
+	// tick doesn't look overdue just because lastSave started at zero.
+	lastSave := time.Now()
+
 	for sm.running.Load() {
 		<-ticker.C
-		if sm.anySlaveRemerging() {
+		if sm.anySlaveRemerging() && time.Since(lastSave) < maxRemergeSaveHoldoff {
 			continue
 		}
 		if sm.vfs.Count() > 0 {
 			if err := sm.vfs.SaveToDisk(vfsFilePath); err != nil {
+				// SaveToDisk already counts the failure in metrics.VFSSaveFailures;
+				// just log here so it isn't double-counted.
 				log.Printf("[SlaveManager] Error saving VFS: %v", err)
+			} else {
+				lastSave = time.Now()
 			}
 		}
 	}

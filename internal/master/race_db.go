@@ -599,6 +599,13 @@ func (r *RaceDB) Reconcile(vfs *VirtualFileSystem) error {
 	}
 	releaseRows.Close()
 	for _, dirPath := range stale {
+		// Re-check immediately before deleting: a dir collected as stale in the
+		// pass above may have been re-added to the VFS in the meantime (e.g. by
+		// a fast remerge racing with this reconcile), in which case the release
+		// row is no longer actually stale and must be kept.
+		if f := vfs.GetFile(dirPath); f != nil && f.IsDir {
+			continue
+		}
 		if _, err := r.db.Exec(`DELETE FROM releases WHERE path = ?`, dirPath); err != nil {
 			return err
 		}

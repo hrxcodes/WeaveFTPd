@@ -219,6 +219,7 @@ func main() {
 		sm.SetManualRemergeMode(stringFromCfg(cfg.Master, "manual_remerge_mode", "instant"))
 		sm.SetRemergeChecksumThreads(intFromCfg(cfg.Master, "remerge_checksum_threads", 1))
 		sm.SetEnableRemergeChecksums(boolFromCfg(cfg.Master, "remerge_checksums", false))
+		sm.SetStaleSlaveClearAfter(time.Duration(intFromCfg(cfg.Master, "stale_slave_clear_after", 0)) * time.Second)
 		warnDeprecatedMasterRemergeKeys(cfg.Master)
 		if err := sm.Start(); err != nil {
 			log.Fatalf("SlaveManager failed: %v", err)
@@ -252,6 +253,7 @@ func main() {
 			sm.SetManualRemergeMode(stringFromCfg(c.Master, "manual_remerge_mode", "instant"))
 			sm.SetRemergeChecksumThreads(intFromCfg(c.Master, "remerge_checksum_threads", 1))
 			sm.SetEnableRemergeChecksums(boolFromCfg(c.Master, "remerge_checksums", false))
+			sm.SetStaleSlaveClearAfter(time.Duration(intFromCfg(c.Master, "stale_slave_clear_after", 0)) * time.Second)
 			warnDeprecatedMasterRemergeKeys(c.Master)
 			if err := sm.ConfigureAuthAllowlist(stringSliceFromCfg(c.Master, "slave_allowlist")); err != nil {
 				log.Printf("[REHASH] invalid master.slave_allowlist: %v", err)

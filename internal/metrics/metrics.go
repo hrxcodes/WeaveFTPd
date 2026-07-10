@@ -89,6 +89,35 @@ var (
 	// climbing value during a race means uploaded files are momentarily invisible
 	// (zero-size) to clients, which makes racers skip and retry them.
 	ZeroSizeRepairs Counter
+
+	// VFS bookkeeping. VFSRebuildCollisions counts entries dropped by
+	// rebuildChildrenLocked because their canonicalized path collided with an
+	// already-occupied key (deterministic keep-existing, but data loss for the
+	// dropped entry). A non-zero value indicates malformed/duplicate map keys
+	// were present and points at a bug upstream that produced them.
+	VFSRebuildCollisions Counter
+
+	// VFSLoadFailures counts LoadFromDisk calls that failed to decode the
+	// saved snapshot (both modern and legacy formats). A non-zero value means
+	// the master started (or will start) with an empty/partially-loaded VFS
+	// and is relying on slaves remerging to repopulate it; it also indicates
+	// the corrupt snapshot file was renamed aside for inspection.
+	VFSLoadFailures Counter
+
+	// VFS persistence. VFSSaveFailures counts SaveToDisk calls that failed for
+	// any reason (encode/sync/rename/etc). VFSSaveDuration tracks how long the
+	// actual disk write (encode+sync+rename+dirsync) takes, so a rising value
+	// under load flags the persist tick as a hot-path contention risk.
+	VFSSaveFailures Counter
+	VFSSaveDuration Latency
+
+	// VFSCachedSlavesAwaitingReconnect is the count of slaves whose VFS entries
+	// are being served from a boot-time snapshot without a confirmed reconnect
+	// yet. A value stuck above zero for a long time after boot means a slave
+	// that was in the last saved snapshot hasn't come back - its listings/race
+	// stats are unconfirmed stale state until it does (or ClearSlave/the opt-in
+	// stale-slave-clear-after sweep removes it).
+	VFSCachedSlavesAwaitingReconnect Gauge
 )
 
 // TransferBegin marks a transfer as started. direction is "upload"/"download".
@@ -127,6 +156,7 @@ func Snapshot() map[string]interface{} {
 	upCount, upAvg, upMax := UploadLatency.Snapshot()
 	dnCount, dnAvg, dnMax := DownloadLatency.Snapshot()
 	rcCount, rcAvg, rcMax := RaceComputeTime.Snapshot()
+	svCount, svAvg, svMax := VFSSaveDuration.Snapshot()
 
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
@@ -156,7 +186,14 @@ func Snapshot() map[string]interface{} {
 			"compute_samples": rcCount,
 		},
 		"vfs": map[string]interface{}{
-			"zero_size_repairs": ZeroSizeRepairs.Value(),
+			"zero_size_repairs":                ZeroSizeRepairs.Value(),
+			"rebuild_collisions":               VFSRebuildCollisions.Value(),
+			"load_failures":                    VFSLoadFailures.Value(),
+			"save_failures":                    VFSSaveFailures.Value(),
+			"save_ms_avg":                      round2(svAvg),
+			"save_ms_max":                      round2(svMax),
+			"save_samples":                     svCount,
+			"cached_slaves_awaiting_reconnect": VFSCachedSlavesAwaitingReconnect.Value(),
 		},
 		"runtime": map[string]interface{}{
 			"goroutines":      runtime.NumGoroutine(),

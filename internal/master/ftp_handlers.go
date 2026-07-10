@@ -243,7 +243,9 @@ func (sm *SlaveManager) DeleteFile(path string) error {
 	if _, err := rs.FetchResponse(index, 5*time.Minute); err != nil && !isIgnorableDeleteError(err) {
 		return err
 	}
-	sm.vfs.DeleteFile(path)
+	if !sm.vfs.DeleteFileIfUnchanged(path, file) {
+		log.Printf("[SlaveManager] VFS entry for %s changed during delete round-trip; leaving VFS as-is (next remerge reconciles)", path)
+	}
 	return nil
 }
 
@@ -278,7 +280,9 @@ func (sm *SlaveManager) RenameFile(from, toDir, toName string) error {
 	if _, err := rs.FetchResponse(index, 30*time.Second); err != nil {
 		return err
 	}
-	sm.vfs.RenameFile(from, to)
+	if !sm.vfs.RenameFileIfUnchanged(from, to, file) {
+		log.Printf("[SlaveManager] VFS entry for %s changed during rename round-trip; leaving VFS as-is (next remerge reconciles)", from)
+	}
 	return nil
 }
 

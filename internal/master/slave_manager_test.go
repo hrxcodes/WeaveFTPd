@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"weaveftpd/internal/core"
+	"weaveftpd/internal/metrics"
 	"weaveftpd/internal/protocol"
 	"weaveftpd/internal/zipscript"
 )
@@ -148,6 +149,85 @@ func TestRemoteSlaveOfflineClearsVFSFiles(t *testing.T) {
 	}
 	if meta := sm.vfs.GetSFVData("/X265/release"); meta != nil {
 		t.Fatalf("expected offline slave metadata to be cleared from VFS, got %+v", meta)
+	}
+}
+
+func TestSetStaleSlaveClearAfterRoundTrips(t *testing.T) {
+	sm := NewSlaveManager("127.0.0.1", 1099, false, "", "", 60*time.Second)
+
+	if got := sm.getStaleSlaveClearAfter(); got != 0 {
+		t.Fatalf("expected stale slave clear-after to default to 0 (disabled), got %v", got)
+	}
+
+	sm.SetStaleSlaveClearAfter(90 * time.Second)
+	if got := sm.getStaleSlaveClearAfter(); got != 90*time.Second {
+		t.Fatalf("expected stale slave clear-after to round-trip to 90s, got %v", got)
+	}
+}
+
+func TestSweepStaleSlavesOnceDisabledByDefaultLeavesCacheUntouched(t *testing.T) {
+	sm := NewSlaveManager("127.0.0.1", 1099, false, "", "", 60*time.Second)
+	sm.vfs.AddFile("/X265/release", VFSFile{IsDir: true, Seen: true, SlaveName: "STALE1"})
+	sm.startupCachedSlaves.Store("STALE1", struct{}{})
+
+	bootTime := time.Now()
+	// staleSlaveClearAfter defaults to 0 (disabled); even a huge elapsed time
+	// must not trigger a clear.
+	sm.sweepStaleSlavesOnce(bootTime.Add(24*time.Hour), bootTime)
+
+	if _, stillCached := sm.startupCachedSlaves.Load("STALE1"); !stillCached {
+		t.Fatalf("expected STALE1 to remain in startupCachedSlaves while the sweep is disabled")
+	}
+	if got := sm.vfs.GetFile("/X265/release"); got == nil {
+		t.Fatalf("expected VFS entry to survive a disabled sweep")
+	}
+}
+
+func TestSweepStaleSlavesOnceWaitsOutTheConfiguredDelay(t *testing.T) {
+	sm := NewSlaveManager("127.0.0.1", 1099, false, "", "", 60*time.Second)
+	sm.vfs.AddFile("/X265/release", VFSFile{IsDir: true, Seen: true, SlaveName: "STALE1"})
+	sm.startupCachedSlaves.Store("STALE1", struct{}{})
+	sm.SetStaleSlaveClearAfter(time.Minute)
+
+	bootTime := time.Now()
+
+	// Not enough time has elapsed since boot yet: nothing should be cleared.
+	sm.sweepStaleSlavesOnce(bootTime.Add(30*time.Second), bootTime)
+	if _, stillCached := sm.startupCachedSlaves.Load("STALE1"); !stillCached {
+		t.Fatalf("expected STALE1 to remain cached before the configured delay elapses")
+	}
+	if got := sm.vfs.GetFile("/X265/release"); got == nil {
+		t.Fatalf("expected VFS entry to survive a too-early sweep")
+	}
+
+	// Delay has now elapsed: the still-uncached (never reconnected) slave must
+	// be cleared and removed from startupCachedSlaves.
+	before := metrics.VFSCachedSlavesAwaitingReconnect.Value()
+	sm.sweepStaleSlavesOnce(bootTime.Add(2*time.Minute), bootTime)
+
+	if _, stillCached := sm.startupCachedSlaves.Load("STALE1"); stillCached {
+		t.Fatalf("expected STALE1 to be removed from startupCachedSlaves once the delay elapses")
+	}
+	if got := sm.vfs.GetFile("/X265/release"); got != nil {
+		t.Fatalf("expected ClearSlave to have removed STALE1's VFS entries, got %+v", got)
+	}
+	if after := metrics.VFSCachedSlavesAwaitingReconnect.Value(); after != before-1 {
+		t.Fatalf("expected VFSCachedSlavesAwaitingReconnect to be decremented by 1, before=%d after=%d", before, after)
+	}
+}
+
+func TestSweepStaleSlavesOnceIgnoresSlaveThatAlreadyReconnected(t *testing.T) {
+	sm := NewSlaveManager("127.0.0.1", 1099, false, "", "", 60*time.Second)
+	sm.vfs.AddFile("/X265/release", VFSFile{IsDir: true, Seen: true, SlaveName: "RECONNECTED"})
+	sm.SetStaleSlaveClearAfter(time.Minute)
+
+	// Simulate a slave that already reconnected via initializeSlaveRemerge's
+	// LoadAndDelete: it is no longer present in startupCachedSlaves at all.
+	bootTime := time.Now()
+	sm.sweepStaleSlavesOnce(bootTime.Add(2*time.Minute), bootTime)
+
+	if got := sm.vfs.GetFile("/X265/release"); got == nil {
+		t.Fatalf("expected VFS entry for a slave never marked as startup-cached to be left alone")
 	}
 }
 

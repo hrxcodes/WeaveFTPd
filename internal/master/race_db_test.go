@@ -132,6 +132,56 @@ func TestRaceDBReconcileDoesNotPurgeWhenVFSIsEmpty(t *testing.T) {
 	}
 }
 
+// TestRaceDBReconcileToleratesDirReaddedBetweenPasses exercises the fix in
+// Reconcile's second loop: a dir collected as "stale" in the first pass (VFS
+// scan) must not be purged if it gets re-added to the VFS before the second
+// pass (DB delete) actually runs - e.g. a fast remerge racing with Reconcile.
+// A unit test cannot literally interleave with Reconcile's own two internal
+// loops without instrumentation hooks this codebase doesn't have, so the
+// realistic version of the race this test can drive is: the dir looks stale
+// (absent from the VFS) at the time the release row is seeded, then gets
+// re-added to the VFS before Reconcile is invoked at all. Reconcile's
+// per-delete re-check must see it present and skip the delete either way.
+func TestRaceDBReconcileToleratesDirReaddedBetweenPasses(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "race.db")
+	rdb, err := NewRaceDB(dbPath)
+	if err != nil {
+		t.Fatalf("NewRaceDB failed: %v", err)
+	}
+	defer rdb.Close()
+
+	releasePath := "/site/TV/Race.Reconcile-GRP"
+	vfs := NewVirtualFileSystem()
+	vfs.AddFile(releasePath, VFSFile{IsDir: true, Seen: true, SlaveName: "slave1"})
+
+	if err := rdb.SaveSFV(releasePath, "release.sfv", map[string]uint32{
+		"file.r00": 1,
+	}); err != nil {
+		t.Fatalf("SaveSFV failed: %v", err)
+	}
+
+	// Remove it from the VFS so it looks stale (first pass would collect it).
+	vfs.DeleteFile(releasePath)
+	if vfs.GetFile(releasePath) != nil {
+		t.Fatalf("expected dir to be absent from VFS after DeleteFile")
+	}
+
+	// Simulate a race: a fast remerge re-adds the dir before Reconcile runs.
+	vfs.AddFile(releasePath, VFSFile{IsDir: true, Seen: true, SlaveName: "slave1"})
+
+	if err := rdb.Reconcile(vfs); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+
+	results := rdb.SearchDirs("Race.Reconcile", 10)
+	if len(results) != 1 {
+		t.Fatalf("expected release row to survive reconcile after dir was re-added, got %d results", len(results))
+	}
+	if results[0].Path != releasePath {
+		t.Fatalf("expected release path %s, got %s", releasePath, results[0].Path)
+	}
+}
+
 func TestRecordUploadDoesNotRewriteExistingPresentRaceWinner(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "race.db")
 	rdb, err := NewRaceDB(dbPath)
